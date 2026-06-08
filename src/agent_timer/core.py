@@ -21,6 +21,8 @@ Example::
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -48,6 +50,7 @@ class _TimerEntry:
     stop_time: float | None = None
     _accumulated: float = 0.0  # seconds accumulated before last stop
     _lap_times: list[float] = field(default_factory=list)  # absolute timestamps
+    _lap_calls: int = 0  # number of explicit lap() calls
 
 
 class AgentTimer:
@@ -93,6 +96,7 @@ class AgentTimer:
         entry.stop_time = None
         entry._accumulated = 0.0
         entry._lap_times = [now]
+        entry._lap_calls = 0
         return self
 
     def stop(self, name: str) -> float:
@@ -115,6 +119,13 @@ class AgentTimer:
         entry.stop_time = now
         entry._accumulated += now - entry.start_time  # type: ignore[operator]
         entry.state = TimerState.STOPPED
+        # Record the stop instant as a final lap boundary so that the time
+        # between the last lap() and stop() is captured by lap_durations().
+        # Without this the trailing segment (often a whole pipeline step) would
+        # be silently dropped. We only do this when at least one explicit lap()
+        # has been recorded, otherwise stop() would manufacture a spurious lap.
+        if len(entry._lap_times) > 1:
+            entry._lap_times.append(now)
         return entry._accumulated
 
     def lap(self, name: str) -> float:
@@ -139,6 +150,7 @@ class AgentTimer:
         last = entry._lap_times[-1] if entry._lap_times else entry.start_time
         duration = now - (last or now)
         entry._lap_times.append(now)
+        entry._lap_calls += 1
         return duration
 
     def reset(self, name: str) -> AgentTimer:
@@ -151,6 +163,37 @@ class AgentTimer:
         """
         self._timers[name] = _TimerEntry(name=name)
         return self
+
+    @contextmanager
+    def measure(self, name: str) -> Iterator[AgentTimer]:
+        """Context manager that starts a timer on entry and stops it on exit.
+
+        The timer is stopped even if the wrapped block raises, so the measured
+        duration is always recorded. This removes the ``try``/``finally``
+        boilerplate around :meth:`start` and :meth:`stop`.
+
+        Example::
+
+            timer = AgentTimer()
+            with timer.measure("llm_call"):
+                ...  # call your LLM
+            print(timer.elapsed("llm_call"))
+
+        Args:
+            name: Timer identifier.
+
+        Yields:
+            ``self`` so laps can be recorded inside the block.
+        """
+        self.start(name)
+        try:
+            yield self
+        finally:
+            # Guard against the timer having been stopped or reset inside the
+            # block; only stop if it is still running.
+            entry = self._timers.get(name)
+            if entry is not None and entry.state == TimerState.RUNNING:
+                self.stop(name)
 
     # ------------------------------------------------------------------
     # Read
@@ -193,8 +236,12 @@ class AgentTimer:
     def lap_durations(self, name: str) -> list[float]:
         """Return a list of durations between consecutive lap checkpoints.
 
-        The first lap duration is from start to first lap call.
-        An empty list is returned if fewer than two checkpoints exist.
+        The first lap duration is from start to the first lap call. Once the
+        timer has been stopped, the trailing segment between the last
+        :meth:`lap` and :meth:`stop` is included as the final duration, so the
+        durations of all recorded steps add up to the total elapsed time.
+
+        An empty list is returned if no :meth:`lap` calls were made.
 
         Raises:
             :class:`KeyError` if the timer does not exist.
@@ -206,13 +253,14 @@ class AgentTimer:
         return [times[i] - times[i - 1] for i in range(1, len(times))]
 
     def lap_count(self, name: str) -> int:
-        """Number of :meth:`lap` calls made on the named timer.
+        """Number of explicit :meth:`lap` calls made on the named timer.
+
+        The final boundary recorded by :meth:`stop` is *not* counted as a lap.
 
         Raises:
             :class:`KeyError` if the timer does not exist.
         """
-        # _lap_times includes the start sentinel; laps are the extra entries
-        return max(0, len(self._get_or_raise(name)._lap_times) - 1)
+        return self._get_or_raise(name)._lap_calls
 
     def has(self, name: str) -> bool:
         """``True`` if a timer with *name* exists."""
